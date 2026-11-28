@@ -1,0 +1,325 @@
+---
+title: "WNV_Project"
+author: "Jyothi"
+date: "2026-11-28"
+output:
+  pdf_document:
+    latex_engine: xelatex
+---
+
+
+```{r, message=FALSE, warning=FALSE, echo=FALSE}
+
+library(readxl)
+library(dplyr)
+library(ggplot2)
+library(tidyr)
+library(binom)
+library(sf)
+library(stringi)
+library(patchwork)
+
+
+```
+
+This project uses two supplementary datasets obtained from a study published in PLOS ONE in 2022, investigating West Nile virus (WNV) and Usutu virus (USUV) seroprevalence among blood donors in Hungary.
+https://pubmed.ncbi.nlm.nih.gov/35395048/
+
+Datasets
+Dataset 1 – Historical WNV incidence: Contains cumulative West Nile virus incidence between 2004 and 2019, 95% confidence intervals, in Hungary's 20 NUTS3 regions.
+Dataset 2 – Blood donor serosurveillance: Contains the number of blood donors tested in 2019 and the number who tested positive for WNV and USUV IgG antibodies across the same regions.
+
+Using R, I will calculate regional WNV seroprevalence and 95% confidence intervals, geographical variation in antibody positivity, and the association between historical WNV incidence and blood donor seroprevalence using Spearman's correlation.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+incidence_raw <- read_excel(
+  "pone.0266840.s001.xlsx"
+)
+
+donors_raw <- read_excel(
+  "pone.0266840.s002.xlsx"
+)
+
+glimpse(incidence_raw)
+
+glimpse(donors_raw)
+```
+
+Here, I am selecting the columns I want (the reason why I used transmute instead of mutate in the first part of my code)
+and I renamed them, I converted few of these columns to a numeric class, and I removed rows that shows totals
+and also rows with no donor samples. Then I created new columns where I calculated prevalence of positive wnv and
+positive usuv. Here, transmute makes more sense than using select, as it allows us to to multiple
+functions.
+
+```{r}
+
+donors <- donors_raw %>%
+  transmute(
+    region = `Statistical Regions (NUTS3)`,
+    n = as.numeric(`Donor Number`),
+    wnv_positive =
+      as.numeric(`anti-WNV IgG Positive Number`),
+    usuv_positive =
+      as.numeric(`anti-USUV IgG Positive Number`)
+  ) %>%
+  filter(!is.na(n), n >0 , region != "TOTAL") %>%
+  mutate(
+    wnv_prev = 100 * wnv_positive / n,
+    usuv_prev = 100 * usuv_positive / n
+  )
+
+```
+
+Here I verified the total number of rows, total number of donor samples and toal number of samples that are wnv positive.
+```{r}
+nrow(donors)
+sum(donors$n)
+sum(donors$wnv_positive)
+```
+
+Using ggplot library, I created a bar graph to show the wnv prevalence for each region in a descending order.
+I used 'reorder' command in the code. We can also use 'arrange' command to first sort the rows in descending order
+and then plot the values.
+
+```{r}
+ggplot(
+  donors,
+  aes(x = wnv_prev,
+      y = reorder(region, wnv_prev))
+) +
+  geom_col(fill = "#377F76") +
+  labs(
+    title = "WNV IgG positive among blood donors",
+    subtitle = "(Hungary, 2019)",
+    x = "Region",
+    y = "IgG-positive donors (%)"
+  ) +
+  theme_minimal()
+```
+
+Wilson is a sensible choice because it performs well across both small and large samples and 
+provides better coverage than Wald, even when the above rule is satisfied.
+
+A WNV seroprevalence of 5% may be statistically considered a low proportion but could still 
+represent significant exposure to WNV from a public health perspective.
+
+```{r}
+donors %>%
+  mutate(
+    negative_donors = n - wnv_positive,
+    normal_approximation = ifelse(
+      wnv_positive >= 10 & negative_donors >= 10,
+      "yes",
+      "no"
+    )
+  ) %>%
+  select(
+    region, n, wnv_positive,
+    negative_donors, wnv_prev,
+    normal_approximation
+  )
+
+
+ci <- binom.confint(
+  x = donors$wnv_positive,
+  n = donors$n,
+  methods = "wilson"
+)
+
+donors$lower_ci <- 100 * ci$lower
+donors$upper_ci <- 100 * ci$upper
+```
+
+```{r}
+ggplot(
+  donors,
+  aes(
+    x = wnv_prev,
+    y =  reorder(region, wnv_prev)
+  )
+) +
+  geom_point(size = 2.5) +
+  geom_errorbar(
+    aes(xmin = lower_ci, xmax = upper_ci),
+    width = 0.2
+  ) +
+  labs(
+    title = "Regional WNV IgG positive among blood donors",
+    subtitle = "(Hungary, 2019) 95% Wilson confidence intervals",
+    x = "Region",
+    y = "IgG-positive donors (%)"
+  ) +
+  theme_minimal()
+```
+
+
+Now lets look at the incidence dataset
+
+```{r}
+glimpse(incidence_raw)
+
+
+incidence <- incidence_raw %>%
+  transmute(
+    region = `Statistical Regions (NUTS3)`,
+    cumulative_incidence =
+      as.numeric(`Cumulative incidence (2004 - 2019)`),
+    incidence_lower =
+      as.numeric(`Lower 95% confidence limit`),
+    incidence_upper =
+      as.numeric(`Upper 95% confidence limit`)
+  ) %>%
+  filter(!is.na(region), region != "TOTAL",
+         !is.na(cumulative_incidence))
+```
+
+I now merged the incidence and donor datasets and looked at the total rows.
+
+Simple linear regression showed a statistically significant positive association between cumulative WNV incidence (2004–2019) and WNV IgG seroprevalence among blood donors in 2019 across the 20 Hungarian regions.
+
+For every additional reported WNV case per 100,000 population in cumulative incidence, regional seroprevalence was, on average, 0.47 percentage points higher (95% CI: 0.164–0.782, p = 0.0048).
+
+Cumulative incidence explained 36.5% of the observed regional variation in seroprevalence (R² = 0.365). 
+
+Given the ecological nature of the analysis, unequal regional donor sample sizes and potential spatial dependence, the results should not be interpreted as evidence of an individual-level or causal relationship. Statistical inference remains conditional on the regression assumptions being satisfied.
+
+```{r}
+analysis_data <- donors %>%
+  inner_join(incidence, by = "region")
+
+glimpse(analysis_data)
+
+
+model <- lm(
+  wnv_prev ~ cumulative_incidence,
+  data = analysis_data
+)
+
+
+summary(model)
+
+confint(model, level = 0.95)
+```
+
+
+```{r}
+ggplot(analysis_data,
+       aes(x = cumulative_incidence, y = wnv_prev)) +
+  geom_point(aes(size = n)) +
+  geom_smooth(method = "lm") +
+  labs(
+    title = "Cumulative WNV incidence and donor IgG positivity",
+    subtitle = "(Hungary, 2019)",
+    x = "Cumulative WNV incidence (2004–2019)",
+    y = "WNV IgG-positive blood donors (%)",
+    size = "Donors sampled"
+  )
+```
+
+
+
+Eurostat NUTS3 boundaries, 2021
+
+```{r}
+url <- paste0(
+  "https://gisco-services.ec.europa.eu/distribution/v2/nuts/",
+  "geojson/NUTS_RG_20M_2021_4326_LEVL_3.geojson"
+)
+
+download.file(
+  url,
+  destfile = "europe_nuts3.geojson",
+  mode = "wb"
+)
+
+# Read the GeoJSON
+hungary_map <- sf::st_read(
+  "europe_nuts3.geojson"
+)
+
+
+# Keep Hungarian regions only
+hungary_map <- hungary_map[
+  substr(hungary_map$NUTS_ID, 1, 2) == "HU",
+]
+
+# Inspect names
+print(hungary_map[, c("NUTS_ID", "NUTS_NAME")])
+```
+
+
+```{r}
+# Normalize accented region names
+normalize_region <- function(x) {
+  x <- iconv(x, from = "UTF-8",
+             to = "ASCII//TRANSLIT")
+  x <- tolower(x)
+  gsub("[^a-z]", "", x)
+}
+
+hungary_map$region_key <- normalize_region(
+  hungary_map$NUTS_NAME
+)
+
+analysis_data$region_key <- normalize_region(
+  analysis_data$region
+)
+
+
+hungary_map <- hungary_map %>% left_join(analysis_data, by = "region_key")
+
+# Checking how many regions matched
+sum(!is.na(hungary_map$wnv_prev))
+
+# Identifying unmatched regions, 
+hungary_map$NUTS_NAME[is.na(hungary_map$wnv_prev)]
+
+hungary_map$region_key[
+  hungary_map$region_key == "csongrad"
+] <- "csongradcsanad"
+
+
+hungary_map <- hungary_map %>%
+  left_join(analysis_data, by = "region_key")
+
+
+
+# Check how many regions matched
+sum(!is.na(hungary_map$wnv_prev))
+
+
+
+ggplot(hungary_map) +
+  geom_sf(
+    aes(fill = wnv_prev.y),
+    color = "white"
+  ) +
+  scale_fill_gradient(
+
+    name = "WNV IgG (%)"
+  ) +
+  labs(
+    title = "West Nile Virus IgG positivity among blood donors",
+    subtitle = "(Hungary, 2019, NUTS3)"
+  )+
+  theme_void()
+
+
+ggplot(hungary_map) +
+  geom_sf(aes(fill = cumulative_incidence.x),
+          color = "white", linewidth = 0.3) +
+  scale_fill_gradient(
+    low = "#FFF0D8",
+    high = "#B84A32",
+    name = "Cumulative incidence"
+  ) +
+  labs(
+    title = "Cumulative WNV incidence",
+    subtitle = "2004–2019"
+  ) +
+  theme_void() +
+  theme(plot.title = element_text(face = "bold"))
+
+```
